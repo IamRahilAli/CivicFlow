@@ -7,20 +7,22 @@ import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
 import bcrypt from 'bcryptjs'
 import { z } from 'zod'
-import { startNotificationWorker, providerConfig } from './notifications.js'
+import { startNotificationWorker, providerConfig, processNotification } from './notifications.js'
 import { PrismaRepository, FileRepository } from './repository.js'
 
 const root = path.dirname(fileURLToPath(import.meta.url))
-try { process.loadEnvFile(path.join(root, '..', '.env')) } catch (error) { if (error.code !== 'ENOENT') throw error }
+const serverless = process.env.VERCEL === '1' || process.env.CIVICFLOW_SERVERLESS === 'true'
+const cloudEmail = () => providerConfig().email && (!serverless || Boolean(process.env.DEMO_NOTIFICATION_EMAIL?.trim()))
+try { if (!serverless) process.loadEnvFile(path.join(root, '..', '.env')) } catch (error) { if (error.code !== 'ENOENT') throw error }
 const allowFileStore = process.env.ALLOW_FILE_STORE === 'true'
 if (process.env.NODE_ENV === 'production' && allowFileStore) {
   console.error('File storage is not permitted in production. Configure PostgreSQL.');
-  process.exit(1)
+  throw new Error('CivicFlow configuration invalid')
 }
 const usePrisma = !allowFileStore
 if (usePrisma && !process.env.DATABASE_URL) {
   console.error('DATABASE_URL is not set. Create .env from .env.example, or set ALLOW_FILE_STORE=true to use the demo file store explicitly.')
-  process.exit(1)
+  throw new Error('CivicFlow configuration invalid')
 }
 const repository = usePrisma
   ? new PrismaRepository()
@@ -28,11 +30,11 @@ const repository = usePrisma
 const sessionSecret = process.env.SESSION_SECRET
 if (!sessionSecret || sessionSecret.length < 16) {
   console.error('SESSION_SECRET must be configured with at least 16 characters.')
-  process.exit(1)
+  throw new Error('CivicFlow configuration invalid')
 }
 if (process.env.NODE_ENV === 'production' && (/replace|dev_only|test-secret/i.test(sessionSecret) || sessionSecret.length < 32)) {
   console.error('Production SESSION_SECRET must be a strong, unique value of at least 32 characters.')
-  process.exit(1)
+  throw new Error('CivicFlow configuration invalid')
 }
 const now = () => new Date().toISOString()
 const sign = payload => {
@@ -75,6 +77,7 @@ const transition = (from, to, action) => async (req, res, next) => {
 }
 
 const app = express()
+if (serverless) app.set('trust proxy', 1)
 app.use(helmet())
 app.use(cors({ origin: process.env.CORS_ORIGIN?.split(',') || ['http://localhost:5173'] }))
 app.use(express.json({ limit: '100kb' }))
@@ -82,6 +85,24 @@ app.disable('x-powered-by')
 app.use('/api/v1', (_req, res, next) => { res.set('Cache-Control', 'no-store'); next() })
 const limiter = limit => rateLimit({ windowMs: 15 * 60 * 1000, limit, standardHeaders: 'draft-7', legacyHeaders: false, handler: (_req,res)=>fail(res,429,'RATE_LIMITED','Too many requests. Please try again later.') })
 const loginLimit=limiter(10), bookingLimit=limiter(30), trackingLimit=limiter(180), citizenChangeLimit=limiter(30)
+// Vercel does not guarantee a continuously running timer. Drain at most two
+// leased jobs during successful queue-related requests, before sending JSON.
+if (serverless && usePrisma) app.use('/api/v1', (req,res,next)=>{
+  if (!cloudEmail() || !((req.method==='POST' && /^\/(?:tokens(?:\/|$)|queue\/next$|counters\/|admin\/(?:tokens|management)\/)/.test(req.path)) || (req.method==='GET' && /^\/queue(?:\/|$)/.test(req.path)))) return next()
+  const json=res.json.bind(res)
+  res.json=body=>{
+    if(res.statusCode>=400) return json(body)
+    void (async()=>{
+      try {
+        const env={...process.env,TWILIO_ACCOUNT_SID:'',TWILIO_AUTH_TOKEN:'',TWILIO_FROM:''}
+        for(let i=0;i<2;i++) if(!await processNotification(repository.prisma,env))break
+      } catch { console.error('Cloud notification processing failed') }
+      if (!res.headersSent && !res.destroyed) json(body)
+    })()
+    return res
+  }
+  next()
+})
 
 app.get('/api/v1/health', async (_req, res, next) => {
   try { res.json({ status: 'ok', service: 'civicflow-api', timestamp: now(), storage: await repository.health() }) } catch (error) { next(error) }
@@ -106,6 +127,7 @@ app.post('/api/v1/tokens', bookingLimit, async (req, res, next) => {
     const parsed = z.object({ officeId: z.string(), serviceId: z.string(), citizenName: z.string().trim().min(2).max(100), idempotencyKey: z.string().min(8).max(100).regex(/^[A-Za-z0-9_-]+$/).refine(v=>!["__proto__","constructor","prototype"].includes(v)), citizenEmail: z.string().trim().email().max(254).optional(), citizenPhone: z.string().regex(/^\+[1-9]\d{7,14}$/).optional(), notificationConsent: z.boolean().optional() }).refine(v=>v.notificationConsent ? Boolean(v.citizenEmail || v.citizenPhone) : !v.citizenEmail && !v.citizenPhone).safeParse(req.body)
     if (!parsed.success) return fail(res, 400, 'VALIDATION_ERROR', 'Check booking details, contact format and notification consent.')
     const config=providerConfig()
+    if(serverless && (parsed.data.citizenPhone || (parsed.data.citizenEmail && (!cloudEmail() || parsed.data.citizenEmail.toLowerCase() !== process.env.DEMO_NOTIFICATION_EMAIL?.trim().toLowerCase())))) return fail(res,409,'NOTIFICATIONS_DISABLED','Cloud demo alerts are restricted to the configured test inbox. Book without alerts.')
     if (process.env.NODE_ENV!=='test' && ((parsed.data.citizenEmail&&(!usePrisma||!config.email))||(parsed.data.citizenPhone&&(!usePrisma||!config.sms)))) return fail(res,409,'NOTIFICATIONS_DISABLED','The selected alert channel is not available. Book without alerts or try another channel.')
     const result = await repository.book(parsed.data)
     res.status(result.replayed ? 200 : 201).json({ data: result.token, replayed: result.replayed || undefined })
@@ -131,7 +153,7 @@ app.get('/api/v1/queue', auth, requireRole('STAFF', 'ADMIN'), async (req, res, n
 app.post('/api/v1/counters/:counterId/pause', auth, requireRole('STAFF', 'ADMIN'), requireAssignedCounter, async (req, res, next) => { try { res.json({ data: await repository.setCounter(req.params.counterId, req.user.officeId, true, req.user.id, req.user.role === 'STAFF' ? req.user.counterId : undefined) }) } catch (error) { next(error) } })
 app.post('/api/v1/counters/:counterId/resume', auth, requireRole('STAFF', 'ADMIN'), requireAssignedCounter, async (req, res, next) => { try { res.json({ data: await repository.setCounter(req.params.counterId, req.user.officeId, false, req.user.id, req.user.role === 'STAFF' ? req.user.counterId : undefined) }) } catch (error) { next(error) } })
 app.get('/api/v1/admin/metrics', auth, requireRole('ADMIN'), async (req, res, next) => { try { res.json({ data: await repository.metrics(req.user.officeId) }) } catch (error) { next(error) } })
-app.get('/api/v1/notifications/config', (_req,res)=>res.json({data:{email:usePrisma&&providerConfig().email,sms:usePrisma&&providerConfig().sms}}))
+app.get('/api/v1/notifications/config', (_req,res)=>res.json({data:{email:usePrisma&&cloudEmail(),sms:usePrisma&&!serverless&&providerConfig().sms}}))
 app.get('/api/v1/admin/notifications', auth, requireRole('ADMIN'), async (req, res, next) => { try { res.json({ data: await repository.notifications(req.user.officeId) }) } catch (error) { next(error) } })
 app.get('/api/v1/admin/audit', auth, requireRole('ADMIN'), async (req, res, next) => { try { res.json({ data: await repository.audit(req.user.officeId) }) } catch (error) { next(error) } })
 app.get('/api/v1/counters', auth, requireRole('STAFF', 'ADMIN'), async (req, res, next) => {
@@ -168,7 +190,7 @@ app.post('/api/v1/admin/management/:operation', auth, requireRole('ADMIN'), asyn
 })
 // In the containerized release the API also serves the compiled SPA on the same origin.
 // Keep API 404s as JSON; never return index.html for unknown API endpoints.
-if (process.env.SERVE_FRONTEND === 'true') {
+if (!serverless && process.env.SERVE_FRONTEND === 'true') {
   const dist = path.join(root, '..', 'dist')
   app.use(express.static(dist, { index: false, maxAge: '1h' }))
   app.get(/^\/(?!api\/).*/, (_req, res) => res.sendFile(path.join(dist, 'index.html')))
@@ -185,13 +207,17 @@ app.use((error, _req, res, _next) => {
   fail(res, status, messages[error?.message] ? error.message : 'INTERNAL_ERROR', messages[error?.message] || 'An unexpected server error occurred.')
 })
 
-const port = Number(process.env.API_PORT || 4000)
-try { console.log(`Storage backend: ${await repository.health()}`) } catch (error) {
-  console.error(`Cannot reach PostgreSQL with DATABASE_URL (${error.code || error.message.split('\n').pop()}). Check the credentials in .env and that PostgreSQL is running. Not falling back to file storage.`)
-  process.exit(1)
+export default app
+
+if (!serverless) {
+  const port = Number(process.env.API_PORT || 4000)
+  try { console.log(`Storage backend: ${await repository.health()}`) } catch (error) {
+    console.error(`Cannot reach PostgreSQL with DATABASE_URL (${error.code || error.message.split('\n').pop()}). Check the credentials in .env and that PostgreSQL is running. Not falling back to file storage.`)
+    process.exit(1)
+  }
+  const server = app.listen(port, () => console.log(`CivicFlow API listening on http://localhost:${port} (${usePrisma ? 'prisma' : 'file fallback'})`))
+  const stopWorker = usePrisma ? startNotificationWorker(repository.prisma) : async()=>{}
+  const shutdown = async signal => { console.log(`${signal}: shutting down`); server.close(async () => { await stopWorker(); await repository.close(); process.exit(0) }) }
+  process.on('SIGINT', () => shutdown('SIGINT'))
+  process.on('SIGTERM', () => shutdown('SIGTERM'))
 }
-const server = app.listen(port, () => console.log(`CivicFlow API listening on http://localhost:${port} (${usePrisma ? 'prisma' : 'file fallback'})`))
-const stopWorker = usePrisma ? startNotificationWorker(repository.prisma) : async()=>{}
-const shutdown = async signal => { console.log(`${signal}: shutting down`); server.close(async () => { await stopWorker(); await repository.close(); process.exit(0) }) }
-process.on('SIGINT', () => shutdown('SIGINT'))
-process.on('SIGTERM', () => shutdown('SIGTERM'))

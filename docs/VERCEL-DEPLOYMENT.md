@@ -1,0 +1,9 @@
+# CivicFlow Vercel educational demo
+
+Apply to a clean Git checkout, not the working local Docker installation. The database migrations have already been applied separately to Neon. No schema migration is introduced by this patch (only a Prisma generator target).
+
+Vercel: Vite preset; Node 22.x; build and function configuration in vercel.json. Production-only environment values: DATABASE_URL (Neon pooled URL with TLS, connection_limit=2 and connect_timeout=30 if not already specified); SESSION_SECRET (unique random 32+ chars); VITE_API_BASE_URL=/api/v1; VITE_PUBLIC_DEMO=true; NOTIFICATIONS_ENABLED=false initially. Do not set ALLOW_FILE_STORE or SERVE_FRONTEND. Do not share or commit secrets. The API and frontend share an origin; configure CORS_ORIGIN to the exact HTTPS site if needed. Preview deployments should not share production credentials.
+
+After successful smoke tests, optionally activate email ONLY for a controlled test inbox: NOTIFICATIONS_ENABLED=true, RESEND_API_KEY, NOTIFICATION_EMAIL_FROM=onboarding@resend.dev, DEMO_NOTIFICATION_EMAIL=<own Resend-registered address>. Redeploy. Public users should use fictional data and book without alerts. No SMS activation. Disable email after controlled tests if public demo access is left open. Request-triggered worker processes up to 2 leased jobs per eligible successful API request; retries need subsequent requests. No always-on worker or uptime monitor on Vercel. Rate limiting remains instance-local and is not a distributed abuse control. This is not a production government service. Do not store real citizen information. Keep admin credentials private. Free-plan limits and cold starts apply.
+
+Smoke: /api/v1/health (200 postgresql), /api/v1/offices (200 with seed office), /api/v1/queue (401), /api/v1/admin/metrics (401), /api/v1/does-not-exist (404). Run scripts/smoke-test.mjs against public URL, then verify booking, staff login, complete, admin reports and optional test email.

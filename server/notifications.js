@@ -61,7 +61,8 @@ export async function processNotification(prisma,env=process.env,fetcher=fetch) 
   if(claimed.count!==1)return true
   const current=await prisma.notificationJob.findUnique({where:{id:job.id},include:{token:{include:{counter:{select:{name:true}},office:{select:{timezone:true}}}}}})
   const message=current.eventType==='QUEUE_DELAY' && await prisma.counter.count({where:{officeId:current.token.officeId,status:'ACTIVE'}}) ? null : messageFor(current)
-  const result=message?await sendNotification(current,message,env,fetcher):{ok:false,retry:false,error:'No consent, recipient, or current event'}
+  const allowed=!(env.VERCEL==='1'||env.CIVICFLOW_SERVERLESS==='true') || (current.channel==='EMAIL' && message?.to.toLowerCase()===env.DEMO_NOTIFICATION_EMAIL?.trim().toLowerCase())
+  const result=message&&allowed?await sendNotification(current,message,env,fetcher):{ok:false,retry:false,error:'No consent, recipient, or current event'}
   const data=result.ok?{status:'SENT',providerRef:result.id,sentAt:new Date(),lastError:null}:result.retry&&current.attemptCount<4?{nextAttemptAt:new Date(Date.now()+60000*2**(current.attemptCount-1)),lastError:result.error}:{status:'FAILED',lastError:result.error}
   await prisma.notificationJob.updateMany({where:{id:job.id,leaseId},data:{...data,leaseId:null,leaseUntil:null}})
   return true
