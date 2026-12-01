@@ -1,0 +1,9 @@
+node_modules
+.env
+.env.*
+!.env.example
+dist
+.git
+*.zip
+server/data
+*.tsbuildinfo

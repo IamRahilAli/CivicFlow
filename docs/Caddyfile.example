@@ -1,0 +1,6 @@
+# Host-level example ONLY; replace example domain with your real DNS name.
+# Application published on host loopback; expose only 80/443 at firewall.
+# Never use this example to claim a public deployment was verified.
+civicflow.example.org {
+    reverse_proxy 127.0.0.1:4000
+}

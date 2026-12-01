@@ -1,0 +1,282 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  ADMIN
+  STAFF
+}
+
+enum TokenStatus {
+  WAITING
+  CALLED
+  IN_PROGRESS
+  COMPLETED
+  SKIPPED
+  CANCELLED
+}
+
+enum CounterStatus {
+  ACTIVE
+  PAUSED
+  INACTIVE
+}
+
+enum NotificationChannel {
+  EMAIL
+  SMS
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+model Office {
+  id           String       @id @default(uuid())
+  name         String
+  address      String
+  timezone     String       @default("Asia/Kolkata")
+  active       Boolean      @default(true)
+  departments  Department[]
+  counters     Counter[]
+  users        User[]
+  tokens       Token[]
+  auditLogs    AuditLog[]
+  dailySequences DailySequence[]
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+}
+
+model Department {
+  id          String    @id @default(uuid())
+  officeId    String
+  office      Office    @relation(fields: [officeId], references: [id], onDelete: Cascade)
+  name        String
+  description String?
+  active      Boolean   @default(true)
+  services    Service[]
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([officeId, name])
+  @@index([officeId, active])
+}
+
+model Service {
+  id                       String            @id @default(uuid())
+  departmentId             String
+  department               Department        @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  name                     String
+  description              String?
+  averageDurationMinutes   Int
+  dailyTokenLimit          Int
+  active                   Boolean           @default(true)
+  schedules                ServiceSchedule[]
+  tokens                   Token[]
+  createdAt                DateTime          @default(now())
+  updatedAt                DateTime          @updatedAt
+  dailySequences           DailySequence[]
+
+  @@unique([departmentId, name])
+  @@index([departmentId, active])
+}
+
+model User {
+  id             String              @id @default(uuid())
+  name           String
+  email          String              @unique
+  sessionVersion Int                 @default(0)
+  passwordHash   String
+  role           UserRole
+  active         Boolean             @default(true)
+  officeId       String?
+  office         Office?             @relation(fields: [officeId], references: [id], onDelete: SetNull)
+  counterId      String?
+  counter        Counter?            @relation(fields: [counterId], references: [id], onDelete: SetNull)
+  assignments    CounterAssignment[]
+  sessions       CounterSession[]
+  queueEvents    QueueEvent[]
+  auditLogs      AuditLog[]
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  @@index([officeId, role, active])
+}
+
+model Counter {
+  id           String              @id @default(uuid())
+  officeId     String
+  office       Office              @relation(fields: [officeId], references: [id], onDelete: Cascade)
+  name         String
+  status       CounterStatus       @default(ACTIVE)
+  users        User[]
+  assignments  CounterAssignment[]
+  sessions     CounterSession[]
+  tokens       Token[]
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+
+  @@unique([officeId, name])
+  @@index([officeId, status])
+}
+
+model CounterAssignment {
+  id         String    @id @default(uuid())
+  staffUserId String
+  counterId  String
+  startsAt   DateTime
+  endsAt     DateTime?
+  staffUser  User      @relation(fields: [staffUserId], references: [id], onDelete: Cascade)
+  counter    Counter   @relation(fields: [counterId], references: [id], onDelete: Cascade)
+
+  @@index([staffUserId, startsAt, endsAt])
+  @@index([counterId, startsAt, endsAt])
+}
+
+model Token {
+  id                    String             @id @default(uuid())
+  trackingReference     String             @unique
+  officeId              String
+  serviceId             String
+  counterId             String?
+  bookingDate           DateTime           @db.Date
+  priority              Boolean            @default(false)
+  sequence              Int
+  citizenEmail          String?
+  citizenPhone          String?
+  notificationConsentAt DateTime?
+  citizenName           String
+  status                TokenStatus        @default(WAITING)
+  estimatedWaitMinutes  Int                @default(0)
+  estimateAt            DateTime?
+  createdAt             DateTime           @default(now())
+  calledAt              DateTime?
+  startedAt             DateTime?
+  completedAt           DateTime?
+  cancelledAt           DateTime?
+  satisfactionRating    Int?
+  ratedAt               DateTime?
+  skippedReason         String?
+  office                Office             @relation(fields: [officeId], references: [id], onDelete: Restrict)
+  service               Service            @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  counter               Counter?           @relation(fields: [counterId], references: [id], onDelete: SetNull)
+  events                QueueEvent[]
+  notifications         NotificationJob[]
+  idempotencyKeys       IdempotencyKey[]
+
+  @@unique([officeId, serviceId, bookingDate, sequence])
+  @@index([officeId, bookingDate, status, sequence])
+  @@index([serviceId, bookingDate, status, sequence])
+}
+
+model IdempotencyKey {
+  key       String   @id
+  tokenId   String
+  createdAt DateTime @default(now())
+  token     Token    @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+}
+
+model DailySequence {
+  officeId   String
+  serviceId  String
+  bookingDate DateTime @db.Date
+  nextValue  Int      @default(1)
+  updatedAt  DateTime @updatedAt
+  office     Office   @relation(fields: [officeId], references: [id], onDelete: Cascade)
+  service    Service  @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+
+  @@id([officeId, serviceId, bookingDate])
+}
+
+model CounterSession {
+  id         String    @id @default(uuid())
+  counterId  String
+  staffUserId String
+  startedAt  DateTime  @default(now())
+  endedAt    DateTime?
+  counter    Counter   @relation(fields: [counterId], references: [id], onDelete: Cascade)
+  staffUser  User      @relation(fields: [staffUserId], references: [id], onDelete: Cascade)
+  pauses     CounterPause[]
+}
+
+model CounterPause {
+  id          String         @id @default(uuid())
+  sessionId   String
+  startedAt   DateTime       @default(now())
+  endedAt     DateTime?
+  reason      String?
+  session     CounterSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+}
+
+model QueueEvent {
+  id            String      @id @default(uuid())
+  tokenId       String
+  actorId       String?
+  eventType     String
+  previousStatus TokenStatus?
+  newStatus     TokenStatus?
+  reason        String?
+  metadata      Json?
+  createdAt     DateTime    @default(now())
+  token         Token       @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+  actor         User?       @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([tokenId, createdAt])
+  @@index([actorId, createdAt])
+}
+
+model NotificationJob {
+  id             String               @id @default(uuid())
+  tokenId        String
+  channel        NotificationChannel
+  eventType      String
+  status         NotificationStatus   @default(PENDING)
+  attemptCount   Int                  @default(0)
+  dedupeKey      String?              @unique
+  nextAttemptAt  DateTime             @default(now())
+  leaseUntil     DateTime?
+  leaseId        String?
+  providerRef    String?
+  lastError      String?
+  createdAt      DateTime             @default(now())
+  sentAt         DateTime?
+  token          Token                @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([status, channel, nextAttemptAt])
+  @@index([tokenId, eventType])
+}
+
+model ServiceSchedule {
+  id          String   @id @default(uuid())
+  serviceId   String
+  weekday     Int
+  opensAt     String
+  closesAt    String
+  service     Service  @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+
+  @@unique([serviceId, weekday])
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  actorId    String?
+  officeId   String?
+  action     String
+  entityType String
+  entityId   String
+  metadata   Json?
+  createdAt  DateTime @default(now())
+  actor      User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  office     Office?  @relation(fields: [officeId], references: [id], onDelete: SetNull)
+
+  @@index([officeId, createdAt])
+  @@index([entityType, entityId, createdAt])
+}

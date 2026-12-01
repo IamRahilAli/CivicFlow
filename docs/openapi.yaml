@@ -1,0 +1,193 @@
+openapi: 3.0.3
+info:
+  title: CivicFlow Queue API
+  version: 0.1.0
+  description: Versioned API for the CivicFlow digital queue management MVP.
+servers:
+  - url: http://localhost:4000/api/v1
+paths:
+  /health:
+    get:
+      summary: Health check
+      responses:
+        '200':
+          description: Service is operational
+  /auth/login:
+    post:
+      summary: Authenticate a staff or administrator
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Signed access token
+        '401':
+          description: Invalid credentials
+  /offices:
+    get:
+      summary: List active offices
+      responses:
+        '200':
+          description: Office list
+  /offices/{officeId}/services:
+    get:
+      summary: List active services for an office
+      parameters:
+        - $ref: '#/components/parameters/OfficeId'
+      responses:
+        '200':
+          description: Service list
+  /tokens:
+    post:
+      summary: Book a queue token
+      description: Requires a unique idempotencyKey to prevent duplicate bookings.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenRequest'
+      responses:
+        '201':
+          description: Token created
+        '409':
+          description: Service unavailable or daily limit reached
+  /queue/{trackingReference}:
+    get:
+      summary: Track a token using its public reference
+      parameters:
+        - name: trackingReference
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Queue state
+        '404':
+          description: Token not found
+  /queue:
+    get:
+      summary: List the active queue for an authorized office
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Queue list
+        '401':
+          description: Authentication required
+  /queue/next:
+    post:
+      summary: Atomically call the next eligible token
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                counterId: { type: string }
+      responses:
+        '200': { description: Token called }
+        '404': { description: Queue is empty or counter is unavailable }
+        '409': { description: Counter is paused or busy }
+  /tokens/{tokenId}/call:
+    post:
+      summary: Call a waiting token
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/TokenId'
+      responses:
+        '200': { description: Token called }
+        '409': { description: Invalid state transition }
+  /tokens/{tokenId}/start:
+    post:
+      summary: Start service for a called token
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/TokenId'
+      responses:
+        '200': { description: Service started }
+  /tokens/{tokenId}/complete:
+    post:
+      summary: Complete an in-progress token
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/TokenId'
+      responses:
+        '200': { description: Service completed }
+  /tokens/{tokenId}/cancel:
+    post:
+      summary: Cancel a waiting token
+      parameters:
+        - $ref: '#/components/parameters/TokenId'
+      responses:
+        '200': { description: Token cancelled }
+  /counters/{counterId}/pause:
+    post:
+      summary: Pause a counter
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CounterId'
+      responses:
+        '200': { description: Counter paused }
+  /counters/{counterId}/resume:
+    post:
+      summary: Resume a counter
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CounterId'
+      responses:
+        '200': { description: Counter resumed }
+  /admin/reports:
+    get:
+      summary: Get persisted operational metrics
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Office metrics and service breakdown }
+        '403': { description: Administrator role required }
+  /admin/notifications:
+    get:
+      summary: List notification jobs
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Notification job list }
+        '403': { description: Administrator role required }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    OfficeId:
+      name: officeId
+      in: path
+      required: true
+      schema: { type: string }
+    TokenId:
+      name: tokenId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    CounterId:
+      name: counterId
+      in: path
+      required: true
+      schema: { type: string }
+  schemas:
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, format: password }
+    TokenRequest:
+      type: object
+      required: [officeId, serviceId, citizenName, idempotencyKey]
+      properties:
+        officeId: { type: string }
+        serviceId: { type: string }
+        citizenName: { type: string, minLength: 2, maxLength: 100 }
+        idempotencyKey: { type: string, minLength: 8, maxLength: 100 }
